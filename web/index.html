@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Lock</title>
+<!--
+  index.html - Live status page for the smart lock.
+
+  Every time a card is tapped on the reader, the Pi calls check_card() in Supabase, which writes a row to the
+  scans table. This page listens for new rows (Supabase Realtime) and shows straight away whether the card
+  belongs to an authorized user.
+
+  The "Test a card" box calls the same check_card() from the browser, so you can try the page without the Pi.
+  It only shows the result; it does not open the lock.
+
+  Setup: fill in SUPABASE_URL and SUPABASE_KEY below (Supabase: Project Settings -> API), then open this file
+  in a browser. The key is the public anon / publishable key, never the service_role / secret key.
+-->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #fff; --text: #1d2330; --muted: #6b7280; --border: #e2e5ea;
+    --ok: #16a34a; --ok-bg: #e8f7ee; --no: #dc2626; --no-bg: #fdecec; --wait: #6b7280; --wait-bg: #eef0f3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e8ebf0; --muted: #9aa3b2; --border: #2b3240;
+      --ok: #4ade80; --ok-bg: #11291b; --no: #f87171; --no-bg: #2e1517; --wait: #9aa3b2; --wait-bg: #222833;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; justify-content: center; padding: 32px 16px;
+  }
+  main { width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 16px; }
+  h1 { font-size: 1.25rem; margin: 0; display: flex; justify-content: space-between; align-items: center; }
+  .conn { font-size: 0.8rem; font-weight: 500; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .conn::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .conn.live::before { background: var(--ok); }
+  .conn.error::before { background: var(--no); }
+
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+
+  #status { text-align: center; padding: 36px 20px; transition: background 0.2s; }
+  #status .icon {
+    width: 88px; height: 88px; margin: 0 auto 16px; border-radius: 50%;
+    display: grid; place-items: center; font-size: 46px; font-weight: 700; color: #fff; background: var(--wait);
+  }
+  #status .title { font-size: 1.5rem; font-weight: 700; }
+  #status .detail { margin-top: 6px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #status.waiting { background: var(--wait-bg); }
+  #status.ok { background: var(--ok-bg); }
+  #status.ok .icon { background: var(--ok); }
+  #status.ok .title { color: var(--ok); }
+  #status.no { background: var(--no-bg); }
+  #status.no .icon { background: var(--no); }
+  #status.no .title { color: var(--no); }
+
+  h2 { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 0 0 12px; }
+  form { display: flex; gap: 8px; }
+  input {
+    flex: 1; min-width: 0; padding: 10px 12px; font: inherit; font-family: ui-monospace, monospace;
+    text-transform: uppercase; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg); color: var(--text);
+  }
+  button {
+    padding: 10px 16px; font: inherit; font-weight: 600; border: 0; border-radius: 8px;
+    background: var(--text); color: var(--card); cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+
+  ul { list-style: none; margin: 0; padding: 0; }
+  li {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 8px 0; border-top: 1px solid var(--border); font-size: 0.9rem;
+  }
+  li:first-child { border-top: 0; }
+  li code { font-family: ui-monospace, monospace; }
+  li time { color: var(--muted); font-size: 0.8rem; margin-left: auto; }
+  .tag { font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+  .tag.ok { color: var(--ok); background: var(--ok-bg); }
+  .tag.no { color: var(--no); background: var(--no-bg); }
+  .empty { color: var(--muted); font-size: 0.9rem; }
+  #setup { display: none; color: var(--no); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Smart Lock <span id="conn" class="conn">Connecting…</span></h1>
+
+  <p id="setup" class="panel">Fill in <code>SUPABASE_URL</code> and <code>SUPABASE_KEY</code> near the bottom of this file, then reload.</p>
+
+  <section id="status" class="panel waiting" aria-live="polite">
+    <div class="icon" id="icon">…</div>
+    <div class="title" id="title">Waiting for a card</div>
+    <div class="detail" id="detail">Tap a card on the reader</div>
+  </section>
+
+  <section class="panel">
+    <h2>Test a card</h2>
+    <form id="test">
+      <input id="uid" placeholder="Card UID, e.g. AC6E3234" autocomplete="off" spellcheck="false" required pattern="[0-9A-Fa-f]+">
+      <button id="check">Check</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Recent taps</h2>
+    <ul id="log"><li class="empty">No taps yet</li></ul>
+  </section>
+</main>
+
+<script>
+  // ---- Settings: Supabase -> Project Settings -> API ----
+  const SUPABASE_URL = "";   // e.g. "https://abcd1234.supabase.co"
+  const SUPABASE_KEY = "";   // anon / publishable key (safe to put in a web page)
+  const RESET_SECONDS = 6;   // How long a result stays on screen before going back to "Waiting"
+
+  const $ = (id) => document.getElementById(id);
+  let resetTimer = null;
+  let recent = [];
+
+  // Big status panel: "waiting", "ok" (authorized) or "no" (refused)
+  function showStatus(state, uid) {
+    const view = {
+      waiting: ["…", "Waiting for a card", "Tap a card on the reader"],
+      ok:      ["✓", "Authorized user", `Card ${uid}: access granted`],
+      no:      ["✕", "Not recognized", `Card ${uid}: access denied`],
+    }[state];
+    $("status").className = `panel ${state}`;
+    [$("icon").textContent, $("title").textContent, $("detail").textContent] = view;
+
+    clearTimeout(resetTimer);
+    if (state !== "waiting") resetTimer = setTimeout(() => showStatus("waiting"), RESET_SECONDS * 1000);
+  }
+
+  function renderLog() {
+    if (!recent.length) { $("log").innerHTML = '<li class="empty">No taps yet</li>'; return; }
+    $("log").replaceChildren(...recent.map((scan) => {
+      const li = document.createElement("li");
+      const code = document.createElement("code");
+      code.textContent = scan.card_uid;
+      const tag = document.createElement("span");
+      tag.className = `tag ${scan.authorized ? "ok" : "no"}`;
+      tag.textContent = scan.authorized ? "Granted" : "Denied";
+      const time = document.createElement("time");
+      time.textContent = new Date(scan.scanned_at).toLocaleTimeString();
+      li.append(code, tag, time);
+      return li;
+    }));
+  }
+
+  function addScan(scan) {
+    if (recent.some((s) => s.id === scan.id)) return;   // Already shown
+    recent = [scan, ...recent].slice(0, 8);
+    renderLog();
+    showStatus(scan.authorized ? "ok" : "no", scan.card_uid);
+  }
+
+  function setConn(text, cls = "") {
+    $("conn").textContent = text;
+    $("conn").className = `conn ${cls}`;
+  }
+
+  async function start() {
+    if (!SUPABASE_URL || !SUPABASE_KEY) {
+      $("setup").style.display = "block";
+      setConn("Not set up", "error");
+      $("check").disabled = true;
+      return;
+    }
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // Last few taps, newest first (shown in the list only, not as the big status)
+    const { data, error } = await db.from("scans").select("*").order("scanned_at", { ascending: false }).limit(8);
+    if (error) { setConn("Error", "error"); console.error(error); return; }
+    recent = data;
+    renderLog();
+
+    // Live: every new row in scans is a new tap
+    db.channel("scans")
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "scans" }, (msg) => addScan(msg.new))
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") setConn("Live", "live");
+        else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setConn("Disconnected", "error");
+      });
+
+    // Test box: same check the Pi does. The new scans row also arrives through Realtime; addScan ignores the repeat
+    $("test").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const uid = $("uid").value.trim().toUpperCase();
+      $("check").disabled = true;
+      const { data: ok, error } = await db.rpc("check_card", { p_uid: uid });
+      $("check").disabled = false;
+      if (error) { alert("Check failed: " + error.message); return; }
+      showStatus(ok ? "ok" : "no", uid);
+      $("uid").value = "";
+    });
+  }
+
+  start();
+</script>
+</body>
+</html>

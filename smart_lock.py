@@ -1,73 +1,81 @@
 """
-smart_lock.py - A basic smart lock: unlock with a known RFID card or the right PIN on the keypad.
+smart_lock.py - A basic smart lock: tap a card on the RC522 reader, and the lock opens if the card is authorized.
 
 What it does:
-  - Waits for either input:
-      RFID card : if its UID is in AUTHORIZED_CARDS, the lock opens. Unknown cards are refused, and their UID is
-                  printed so you can add it to the list.
-      Keypad    : type the PIN and press # to submit. * clears what you've typed so far.
+  - Reads each card tapped on the reader (rc522.py) and checks its UID in Supabase (check_card in
+    supabase/schema.sql). Supabase also logs the tap, so the web page (web/index.html) shows it live.
+  - If SUPABASE_URL is empty or Supabase can't be reached, the UID is checked against AUTHORIZED_CARDS instead.
   - Opening means switching LOCK_GPIO on for UNLOCK_SECONDS (wire a relay module, an electric strike or simply an
     LED to it), then switching it off again.
-  - After MAX_WRONG_PINS wrong PINs in a row, the keypad is ignored for LOCKOUT_SECONDS.
-  - Every event goes through report_event(). For now it only prints, but that's where the wireless part of the
-    project would go: send the event over Wi-Fi (MQTT, HTTP), Bluetooth, LoRa, etc.
+  - Every event goes through report_event(). For now it only prints.
 
-Files: pn532.py or rc522.py (RFID reader driver, see READER below) and keypad.py (keypad driver) must be in the
-       same folder.
+RC522 wiring (3.3 V only): SDA -> GPIO8, SCK -> GPIO11, MOSI -> GPIO10, MISO -> GPIO9, RST -> GPIO25, IRQ unused.
+Enable SPI first: sudo raspi-config -> Interface Options -> SPI -> Yes, then reboot.
+
+Files: rc522.py (RFID reader driver) must be in the same folder.
 Run:   python3 smart_lock.py        (Ctrl+C to stop)
 """
 
+import json
 import time
+import urllib.error
+import urllib.request
 
 from gpiozero import DigitalOutputDevice
 
-from keypad import Keypad
+from rc522 import RC522
 
 
 # ---------------- Settings ----------------
-READER = "PN532"        # Which RFID module is wired: "PN532" (pn532.py) or "RC522" (rc522.py)
+# Supabase: Project Settings -> API. Leave SUPABASE_URL empty to use only AUTHORIZED_CARDS
+SUPABASE_URL = ""       # e.g. "https://abcd1234.supabase.co"
+SUPABASE_KEY = ""       # anon / publishable key (it can only call check_card, not read the card list)
 
 AUTHORIZED_CARDS = {
-    # UID (as printed by pn532.py or rc522.py)  : who it belongs to
-    "04A1B2C3": "Example card",
+    # Offline backup list, used when Supabase isn't set up or can't be reached
+    # UID (as printed by rc522.py)  : who it belongs to
+    "AC6E3234": "Card in Supabase",
 }
-PIN_CODE = "1234"
 
 LOCK_GPIO = 17          # Pi pin 11. HIGH = unlocked. Use a relay module or transistor for a real lock, never the pin directly
 UNLOCK_SECONDS = 5      # How long the lock stays open
-MAX_WRONG_PINS = 3      # Wrong PINs in a row before the keypad locks out
-LOCKOUT_SECONDS = 30
-CARD_GONE_POLLS = 3     # A card counts as removed after this many empty reads in a row (see the test loop in pn532.py / rc522.py)
+CARD_GONE_POLLS = 3     # A card counts as removed after this many empty reads in a row (see read_uid in rc522.py)
 LOOP_DELAY = 0.05       # 50 ms between checks: fast enough to feel instant, light on the CPU
 
 
-def make_reader():
-    """Create the reader chosen in READER. Both drivers have the same read_uid(), close() and info."""
-    if READER == "PN532":
-        from pn532 import PN532
-        return PN532()
-    if READER == "RC522":
-        from rc522 import RC522
-        return RC522()
-    raise ValueError(f"Unknown READER {READER!r}: use \"PN532\" or \"RC522\"")
+def check_card_online(uid):
+    """Ask Supabase whether this UID may open the lock (and log the tap).
+    Returns True or False, or None if Supabase isn't set up or didn't answer."""
+    if not SUPABASE_URL:
+        return None
+    headers = {"apikey": SUPABASE_KEY, "Content-Type": "application/json"}
+    if not SUPABASE_KEY.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"  # Older anon keys (JWTs) also go here
+    request = urllib.request.Request(
+        f"{SUPABASE_URL.rstrip('/')}/rest/v1/rpc/check_card",
+        data=json.dumps({"p_uid": uid}).encode(),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return json.load(response) is True   # The function returns a plain true or false
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        report_event("SUPABASE_ERROR", str(error))
+        return None
 
 
 def report_event(kind, detail=""):
-    """Record one event. Replace or extend this to send events wirelessly, for example:
-       mqtt_client.publish("smartlock/events", f"{kind}:{detail}")"""
+    """Record one event. Replace or extend this to send events somewhere else."""
     stamp = time.strftime("%H:%M:%S")
     print(f"[{stamp}] {kind} {detail}".rstrip())
 
 
 class SmartLock:
     def __init__(self):
-        self.reader = make_reader()
-        self.keypad = Keypad()
+        self.reader = RC522()
         self.lock = DigitalOutputDevice(LOCK_GPIO, initial_value=False)  # Start locked
 
-        self.typed = ""              # Digits typed so far
-        self.wrong_pins = 0          # Wrong PINs in a row
-        self.lockout_until = 0.0     # time.monotonic() value when the keypad works again
         self.card_present = None     # UID of the card on the reader right now, so one tap counts once
         self.card_misses = 0
 
@@ -76,7 +84,7 @@ class SmartLock:
     def unlock(self, reason):
         report_event("UNLOCKED", reason)
         self.lock.on()
-        time.sleep(UNLOCK_SECONDS)   # Simple version: inputs are not checked while the door is open
+        time.sleep(UNLOCK_SECONDS)   # Simple version: the reader is not checked while the door is open
         self.lock.off()
         report_event("LOCKED")
 
@@ -85,7 +93,7 @@ class SmartLock:
     def check_card(self):
         uid = self.reader.read_uid()
         if uid is None:
-            # A card left on the reader may not answer every time, so wait for several misses before
+            # A card left on the reader doesn't answer every time, so wait for several misses before
             # deciding it's gone. Only then can the same card trigger the lock again
             self.card_misses += 1
             if self.card_misses >= CARD_GONE_POLLS:
@@ -97,45 +105,16 @@ class SmartLock:
             return                   # Same card still on the reader: already handled
         self.card_present = uid
 
-        if uid in AUTHORIZED_CARDS:
-            self.unlock(f"card {uid} ({AUTHORIZED_CARDS[uid]})")
+        allowed = check_card_online(uid)
+        source = "Supabase"
+        if allowed is None:          # Not set up or offline: fall back to the local list
+            allowed = uid in AUTHORIZED_CARDS
+            source = "local list"
+
+        if allowed:
+            self.unlock(f"card {uid} ({source})")
         else:
-            report_event("CARD_REFUSED", uid)
-
-    # ---------- Keypad ----------
-
-    def check_keypad(self):
-        key = self.keypad.scan()
-        if key is None:
-            return
-
-        if time.monotonic() < self.lockout_until:
-            report_event("KEYPAD_LOCKED_OUT")
-            return
-
-        if key == "*":               # Clear
-            self.typed = ""
-            report_event("PIN_CLEARED")
-        elif key == "#":             # Submit
-            self.submit_pin()
-        elif key.isdigit():
-            self.typed += key
-            print("PIN:", "*" * len(self.typed))  # Show progress without showing the digits
-        # A, B, C and D do nothing here: free for your own features (doorbell, change PIN, ...)
-
-    def submit_pin(self):
-        entered, self.typed = self.typed, ""
-        if entered == PIN_CODE:
-            self.wrong_pins = 0
-            self.unlock("PIN")
-            return
-
-        self.wrong_pins += 1
-        report_event("PIN_WRONG", f"{self.wrong_pins}/{MAX_WRONG_PINS}")
-        if self.wrong_pins >= MAX_WRONG_PINS:
-            self.wrong_pins = 0
-            self.lockout_until = time.monotonic() + LOCKOUT_SECONDS
-            report_event("KEYPAD_LOCKOUT", f"{LOCKOUT_SECONDS}s")
+            report_event("CARD_REFUSED", f"{uid} ({source})")
 
     # ---------- Main loop ----------
 
@@ -143,14 +122,12 @@ class SmartLock:
         report_event("READY", self.reader.info)
         while True:
             self.check_card()
-            self.check_keypad()
             time.sleep(LOOP_DELAY)
 
     def close(self):
         self.lock.off()              # Leave the door locked when the program stops
         self.lock.close()
         self.reader.close()
-        self.keypad.close()
 
 
 if __name__ == "__main__":
